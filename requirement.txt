@@ -1,3 +1,3 @@
-aiogram
 aiohttp
 psutil
+aiogram
