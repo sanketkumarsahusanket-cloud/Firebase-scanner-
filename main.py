@@ -1,4 +1,4 @@
-# Firemain.py — NEXA Scanner
+# Firemain.py — NEXA Scanner (RAM/CPU optimized)
 
 import os
 import asyncio
@@ -7,6 +7,7 @@ import logging
 import time
 import json
 import re
+import gc
 from datetime import date
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, Router
@@ -24,10 +25,13 @@ except ImportError:
 
 # ================= CONFIG =================
 MAIN_BOT_TOKEN = "9255401175:AAFcOSdtbBPGwZ0-xnIi411pV2csBn8M26I"
-AUDIT_GROUP_ID = "-1004304107648" 
-OWNER_ID = "-8341244619"
-PORT = int(os.environ.get("PORT", 8080))
-CONCURRENCY = 100
+AUDIT_GROUP_ID = "-1004304107648"
+OWNER_ID = "8341244619"
+PORT = 8080
+
+# RAM/CPU tuned
+CONCURRENCY = 25        # 100 -> 25
+CHUNK_SIZE = 50         # ek baar mein 50 URLs memory mein
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 log = logging.getLogger("NexaScanner")
@@ -106,7 +110,7 @@ def extract_valid_url(text):
         return None
     return m.group(0).replace("http://", "https://").rstrip("/")
 
-# ================= SCAN ENGINE (SAME AS OLD) =================
+# ================= SCAN ENGINE =================
 async def scan_single_firebase(session, raw_text, sem):
     base_url = extract_valid_url(raw_text)
     if not base_url:
@@ -183,31 +187,55 @@ class Progress:
 async def scan_urls(urls, progress, kill_evt):
     sem = asyncio.Semaphore(CONCURRENCY)
     results = []
-    conn = aiohttp.TCPConnector(limit=CONCURRENCY, limit_per_host=10, ttl_dns_cache=300)
-    timeout = aiohttp.ClientTimeout(total=25)
-    async with aiohttp.ClientSession(connector=conn, timeout=timeout) as session:
-        async def worker(raw):
-            if kill_evt.is_set():
-                return None
-            return await scan_single_firebase(session, raw, sem)
+    conn = aiohttp.TCPConnector(
+        limit=CONCURRENCY,
+        limit_per_host=5,
+        ttl_dns_cache=300,
+        force_close=True,
+        enable_cleanup_closed=True
+    )
+    timeout = aiohttp.ClientTimeout(total=20, connect=6, sock_read=8)
 
-        tasks = [asyncio.create_task(worker(u)) for u in urls]
-        for fut in asyncio.as_completed(tasks):
-            try:
-                res = await fut
-            except Exception:
-                res = None
-            if res is None:
-                continue
-            results.append(res)
-            progress.done += 1
-            if res["valid"]:
-                progress.valid += 1
-            else:
-                progress.invalid += 1
-            if res["firebase"]:
-                progress.online += res["online"]
-                progress.offline += res["offline"]
+    async with aiohttp.ClientSession(connector=conn, timeout=timeout) as session:
+        for start in range(0, len(urls), CHUNK_SIZE):
+            if kill_evt.is_set():
+                break
+            chunk = urls[start:start + CHUNK_SIZE]
+
+            async def worker(raw):
+                if kill_evt.is_set():
+                    return None
+                try:
+                    return await scan_single_firebase(session, raw, sem)
+                except Exception:
+                    return None
+
+            tasks = [asyncio.create_task(worker(u)) for u in chunk]
+            for fut in asyncio.as_completed(tasks):
+                try:
+                    res = await fut
+                except Exception:
+                    res = None
+                if res is None:
+                    continue
+
+                # drop raw input for valid firebases to save RAM
+                if res.get("firebase") and res["url"] != "Invalid / No URL Found":
+                    res.pop("input", None)
+
+                results.append(res)
+                progress.done += 1
+                if res["valid"]:
+                    progress.valid += 1
+                else:
+                    progress.invalid += 1
+                if res["firebase"]:
+                    progress.online += res["online"]
+                    progress.offline += res["offline"]
+
+            del tasks
+            gc.collect()
+
     return results
 
 # ================= PROGRESS UPDATER =================
@@ -252,7 +280,7 @@ def build_invalid_txt(results):
             u = r["url"] if r["url"].startswith("http") else f"https://{r['url']}"
             lines.append(u)
         else:
-            lines.append(r["input"])
+            lines.append(r.get("input") or r.get("url") or "")
     return "\n".join(lines) if lines else ""
 
 def build_report(results, duration):
@@ -573,6 +601,7 @@ async def queue_worker():
             CURRENT_JOB = None
             SCAN_QUEUE.task_done()
             PENDING_USERS.discard(job["user_id"])
+            gc.collect()
 
 async def process_job(job):
     urls = job["payload"]
@@ -627,21 +656,37 @@ async def process_job(job):
         pass
 
     report = build_report(results, duration)
-    await main_bot.send_message(job["chat_id"], report)
+    try:
+        await main_bot.send_message(job["chat_id"], report)
+    except Exception as e:
+        log.error(f"report send err: {e}")
 
     valid_txt = build_valid_txt(results)
     invalid_txt = build_invalid_txt(results)
 
-    await main_bot.send_document(
-        job["chat_id"],
-        BufferedInputFile((valid_txt or "").encode("utf-8"), filename="valid_online.txt"),
-        caption="✅ Valid — online only, highest online first"
-    )
-    await main_bot.send_document(
-        job["chat_id"],
-        BufferedInputFile((invalid_txt or "").encode("utf-8"), filename="invalid.txt"),
-        caption="❌ Invalid — 0 online + non-firebase"
-    )
+    valid_content = valid_txt if valid_txt.strip() else "NO VALID ONLINE FIREBASE FOUND\n"
+    try:
+        await main_bot.send_document(
+            job["chat_id"],
+            BufferedInputFile(valid_content.encode("utf-8"), filename="valid_online.txt"),
+            caption="✅ Valid — online only, highest online first"
+        )
+    except Exception as e:
+        log.error(f"valid file err: {e}")
+
+    invalid_content = invalid_txt if invalid_txt.strip() else "NO INVALID FIREBASE FOUND\n"
+    try:
+        await main_bot.send_document(
+            job["chat_id"],
+            BufferedInputFile(invalid_content.encode("utf-8"), filename="invalid.txt"),
+            caption="❌ Invalid — 0 online + non-firebase"
+        )
+    except Exception as e:
+        log.error(f"invalid file err: {e}")
+
+    # free big list after sending
+    results.clear()
+    gc.collect()
 
 # ================= WEB SERVER =================
 async def web_server():
